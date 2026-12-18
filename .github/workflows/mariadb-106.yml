@@ -1,0 +1,411 @@
+name: MariaDB 10.6 backport RPMs
+
+# Builds the MariaDB 10.6 backport RPMs from centminmod/centminmod-mariadb-rpms
+# (private, checked out read-only), tests an upgrade/downgrade round trip and mtr,
+# and on request signs and publishes EL8/EL9 to the R2-backed YUM repo.
+# Everything in this repo's logs and artifacts is public: never build embargoed
+# fixes here (use scripts/local-build.sh in the private repo).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: centminmod-mariadb-rpms commit SHA, branch or tag
+        required: true
+        default: main
+      els:
+        description: EL releases to build and test, space separated
+        required: true
+        default: '8 9 10'
+      publish:
+        description: Sign and publish to R2 (main branch only, needs release approval)
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [mariadb-106-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mariadb-106-${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SERIES: '10.6'
+  SRC_REPO: centminmod/centminmod-mariadb-rpms
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      sha: ${{ steps.m.outputs.sha }}
+      on_main: ${{ steps.main.outputs.on_main }}
+    steps:
+      - name: Validate the requested ref
+        id: ref
+        env:
+          REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+        run: |
+          [[ $REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && $REF != *..* ]] || { echo "::error::invalid ref"; exit 1; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ steps.ref.outputs.ref }}
+          token: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Resolve commit and EL matrix
+        id: m
+        env:
+          ELS: ${{ inputs.els || github.event.client_payload.els || '8 9 10' }}
+        run: |
+          # shellcheck disable=SC2086 # split the space-separated list on purpose
+          json=$(printf '%s\n' $ELS | grep -xE '8|9|10' | jq -R . | jq -sc 'unique')
+          [ "$json" != "[]" ] || { echo "::error::no valid EL release in '$ELS'"; exit 1; }
+          sha=$(git -C src rev-parse HEAD)
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building $SRC_REPO@$sha for EL $json" >> "$GITHUB_STEP_SUMMARY"
+
+      # Publishing must only ship reviewed code: the built commit has to be on the
+      # source repo's main, whatever ref this run was given.
+      - name: Check the commit is on the source repo's main
+        id: main
+        env:
+          GH_TOKEN: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          SHA: ${{ steps.m.outputs.sha }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          status=$(gh api "repos/$SRC_REPO/compare/main...$SHA" --jq .status)
+          on_main=false
+          case $status in identical | behind) on_main=true ;; esac
+          echo "on_main=$on_main" >> "$GITHUB_OUTPUT"
+          echo "On $SRC_REPO main: $on_main (compare status: $status)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISH" = true ] && [ "$on_main" != true ]; then
+            echo "::error::publish needs a commit on $SRC_REPO main; $SHA is not (status: $status)"
+            exit 1
+          fi
+
+  build:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        el: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Check out build scripts and patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.setup.outputs.sha }}
+          token: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Build on the larger /mnt disk
+        run: |
+          sudo mkdir -p /mnt/build
+          sudo chown "$(id -u):$(id -g)" /mnt/build
+          df -h / /mnt
+
+      - name: Build RPMs in almalinux:${{ matrix.el }}
+        env:
+          EL: ${{ matrix.el }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/src:/src:ro" -v /mnt/build:/build \
+            "almalinux:$EL" \
+            bash -c "/src/scripts/install-build-deps.sh && /src/scripts/build-rpms.sh $SERIES /build/out" \
+            2>&1 | tee build.log
+          sudo chown -R "$(id -u):$(id -g)" /mnt/build/out
+          df -h /mnt
+
+      - name: Upload RPMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpms-el${{ matrix.el }}
+          path: /mnt/build/out/el${{ matrix.el }}
+          retention-days: 14
+          compression-level: 0
+
+      - name: Compare package set with the official repo
+        env:
+          EL: ${{ matrix.el }}
+        run: |
+          rc=0
+          parity=$(src/scripts/check-package-set.sh "$SERIES" "$EL" "/mnt/build/out/el$EL/x86_64" 2>&1) || rc=$?
+          {
+            echo "### EL$EL build"
+            echo '```'
+            printf '%s\n' "$parity"
+            echo '```'
+            echo '| RPM | Bytes |'
+            echo '|---|---|'
+            find "/mnt/build/out/el$EL" -name '*.rpm' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' -printf '| %f | %s |\n' | sort
+          } > "summary-build-el$EL.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "summary-build-el$EL.md"
+          exit "$rc"
+
+      - name: Upload build summary and log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: summary-build-el${{ matrix.el }}
+          path: |
+            summary-build-el${{ matrix.el }}.md
+            build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  test:
+    needs: [setup, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        el: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out build scripts and patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.setup.outputs.sha }}
+          token: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Install Sysbox
+        run: |
+          curl -fLO https://github.com/nestybox/sysbox/releases/download/v0.7.2/sysbox-ce_0.7.2.linux_amd64.deb
+          echo "50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9  sysbox-ce_0.7.2.linux_amd64.deb" | sha256sum -c -
+          sudo dpkg -i sysbox-ce_0.7.2.linux_amd64.deb || sudo apt-get install -f
+          for _ in 1 2 3; do
+            sudo test -S /run/sysbox/sysfs.sock && break
+            sudo systemctl restart sysbox || true
+            sleep 10
+          done
+          sudo test -S /run/sysbox/sysfs.sock || { echo "::error::sysbox-fs did not start"; exit 1; }
+
+      - name: Download RPMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpms-el${{ matrix.el }}
+          path: rpms
+
+      - name: Start almalinux/${{ matrix.el }}-init with systemd
+        env:
+          EL: ${{ matrix.el }}
+        run: |
+          docker build -t "cmm-test:el$EL" --build-arg "EL=$EL" -f dockerfiles/Dockerfile-test dockerfiles
+          docker run --cgroupns host -d --name cmm_test \
+            --privileged --runtime=sysbox-runc \
+            --cap-add=SYS_ADMIN --cap-add=SYS_RESOURCE \
+            --security-opt seccomp=unconfined --security-opt label=disable --security-opt apparmor=unconfined \
+            --tmpfs /run --tmpfs /run/lock \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
+            -v "$GITHUB_WORKSPACE/src:/src:ro" -v "$GITHUB_WORKSPACE/rpms:/rpms:ro" \
+            "cmm-test:el$EL"
+          for _ in $(seq 1 30); do
+            state=$(docker exec cmm_test systemctl is-system-running 2>/dev/null || true)
+            case $state in running | degraded) break ;; esac
+            sleep 2
+          done
+          echo "systemd: $state"
+
+      - name: Upgrade and downgrade round trip
+        id: roundtrip
+        run: docker exec cmm_test /src/scripts/test-upgrade-downgrade.sh "$SERIES" /rpms/x86_64 2>&1 | tee roundtrip.log
+
+      - name: mtr tests touched by the patch series
+        id: mtr
+        run: |
+          docker exec cmm_test bash -c "dnf -y upgrade 'MariaDB-*' && dnf -y install MariaDB-test" > /dev/null
+          docker exec cmm_test rpm -q MariaDB-server MariaDB-test
+          docker exec cmm_test /src/scripts/run-mtr.sh "$SERIES" 2>&1 | tee mtr.log
+
+      - name: Test summary
+        if: always()
+        env:
+          EL: ${{ matrix.el }}
+          ROUNDTRIP: ${{ steps.roundtrip.outcome }}
+          MTR: ${{ steps.mtr.outcome }}
+        run: |
+          {
+            echo "### EL$EL tests"
+            echo "| Test | Result |"
+            echo "|---|---|"
+            echo "| Upgrade/downgrade round trip | $ROUNDTRIP |"
+            echo "| mtr | $MTR |"
+            if [ -f roundtrip.log ]; then
+              echo '```'
+              grep -E '^== |release|VERSION|10\.6\.' roundtrip.log | tail -25
+              echo '```'
+            fi
+          } | tee "summary-test-el$EL.md"
+          cat "summary-test-el$EL.md" >> "$GITHUB_STEP_SUMMARY"
+          docker exec cmm_test journalctl -u mariadb --no-pager > mariadb-journal.log 2>&1 || true
+
+      - name: Upload test summary and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: summary-test-el${{ matrix.el }}
+          path: |
+            summary-test-el${{ matrix.el }}.md
+            roundtrip.log
+            mtr.log
+            mariadb-journal.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    needs: [setup, build, test]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && needs.setup.outputs.on_main == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Required reviewers and the signing/R2 secrets live on this environment.
+    environment: mariadb-rpms-release
+    concurrency:
+      group: r2-publish-mariadb-rpms
+      cancel-in-progress: false
+    steps:
+      - name: Check out build scripts and patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.setup.outputs.sha }}
+          token: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Download RPMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rpms-el*
+          path: artifacts
+
+      - name: Install rclone v1.76.1
+        run: |
+          curl -fsSLO https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip
+          echo "76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31  rclone-v1.76.1-linux-amd64.zip" | sha256sum -c -
+          unzip -q -j rclone-v1.76.1-linux-amd64.zip 'rclone-v1.76.1-linux-amd64/rclone' -d "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure rclone for R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          umask 077
+          mkdir -p ~/.config/rclone
+          printf '[r2]\ntype = s3\nprovider = Cloudflare\naccess_key_id = %s\nsecret_access_key = %s\nendpoint = %s\nno_check_bucket = true\n' \
+            "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY" "$R2_ENDPOINT" > ~/.config/rclone/rclone.conf
+
+      - name: Copy the published tree into the stage
+        env:
+          BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          # shellcheck source=/dev/null
+          . "src/mariadb/$SERIES/release.env"
+          mkdir -p out stage
+          for el in $PUBLISH_ELS; do
+            [ -d "artifacts/rpms-el$el" ] || { echo "::error::no EL$el build in this run; build all of PUBLISH_ELS ($PUBLISH_ELS)"; exit 1; }
+            mv "artifacts/rpms-el$el" "out/el$el"
+            rclone copy "r2:$BUCKET/mariadb/$SERIES/el$el" "stage/mariadb/$SERIES/el$el"
+          done
+          du -sh out stage
+
+      - name: Sign, stage and write repo metadata in almalinux:9
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_FPR: ${{ vars.GPG_KEY_FPR }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          docker run --rm -e GPG_PRIVATE_KEY -e GPG_KEY_FPR -e GPG_PASSPHRASE -e SERIES \
+            -v "$GITHUB_WORKSPACE/src:/src:ro" -v "$GITHUB_WORKSPACE/out:/out" -v "$GITHUB_WORKSPACE/stage:/stage" \
+            almalinux:9 bash -ec '
+              dnf -y -q install rpm-sign createrepo_c gnupg2
+              mapfile -t rpms < <(find /out -name "*.rpm" | sort)
+              /src/scripts/sign-rpms.sh /src/repo/RPM-GPG-KEY-centminmod-mariadb "${rpms[@]}"
+              /src/scripts/stage-release.sh "$SERIES" /out /stage
+              for d in /stage/mariadb/"$SERIES"/el*/*/; do /src/scripts/make-repo.sh "$d"; done
+            '
+          sudo chown -R "$(id -u):$(id -g)" stage
+
+      - name: Publish to R2
+        env:
+          BUCKET: ${{ vars.R2_BUCKET }}
+        run: src/scripts/publish-r2.sh stage "r2:$BUCKET"
+
+      - name: Check the live repo
+        run: |
+          # shellcheck source=/dev/null
+          . "src/mariadb/$SERIES/release.env"
+          for el in $PUBLISH_ELS; do
+            url="$REPO_BASE_URL/mariadb/$SERIES/el$el/x86_64/repodata/repomd.xml"
+            curl -fsS -o /dev/null -w "%{http_code} $url\n" "$url"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+  report:
+    # Posts a PR artifact on the centminmod-mariadb-rpms pull request that dispatched
+    # this run. PR artifacts are a GitHub public preview, so this never fails the run.
+    needs: [setup, build, test]
+    if: always() && github.event_name == 'repository_dispatch' && github.event.client_payload.pr_url != ''
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Download summaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: summary-*
+          path: summaries
+          merge-multiple: true
+
+      - name: Write report
+        env:
+          SHA: ${{ needs.setup.outputs.sha }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "## MariaDB $SERIES backport CI for \`${SHA:0:12}\`"
+            echo
+            echo '```mermaid'
+            echo 'flowchart LR'
+            echo "  B[build + parity: $BUILD] --> T[upgrade/downgrade + mtr: $TEST]"
+            echo '```'
+            echo
+            echo "Workflow run: $RUN_URL"
+            echo
+            cat summaries/summary-build-el*.md summaries/summary-test-el*.md 2>/dev/null
+          } > report.md
+
+      - name: Publish PR artifact
+        env:
+          GH_TOKEN: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          PR_URL: ${{ github.event.client_payload.pr_url }}
+          SHA: ${{ needs.setup.outputs.sha }}
+        run: |
+          [[ $PR_URL =~ ^https://github\.com/centminmod/centminmod-mariadb-rpms/pull/[0-9]+$ ]] || { echo "::error::unexpected pr_url"; exit 1; }
+          gh extension install github/gh-pr-artifact --pin v0.5.1
+          gh pr-artifact publish "$PR_URL" --name "CI build and test" --body-file report.md --commit "$SHA"
