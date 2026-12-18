@@ -1,0 +1,13 @@
+# systemd test container for AlmaLinux 8/9/10, run under Sysbox.
+# Follows the centminmod-workflows AlmaLinux images, without the Centmin Mod scripts.
+ARG EL=9
+FROM almalinux/${EL}-init
+
+ENV container=docker
+RUN dnf -y install --skip-broken procps-ng iproute which diffutils && dnf clean all
+RUN systemctl mask systemd-journald-audit.socket systemd-udev-trigger.service \
+      systemd-firstboot.service systemd-networkd-wait-online.service
+RUN printf 'ReadKMsg=no\nStorage=volatile\n' >> /etc/systemd/journald.conf
+
+VOLUME [ "/sys/fs/cgroup", "/run", "/tmp" ]
+CMD ["/sbin/init"]
