@@ -37,7 +37,9 @@ flowchart LR
   downgrades back with `distro-sync`, and checks the data each time. It then runs
   the mtr tests the patches touch. EL10 has no official baseline, so it gets a fresh
   install test.
-- **publish** (only `workflow_dispatch` with `publish: true` on `main`): waits for the
+- **publish** (only `workflow_dispatch` with `publish: true`, run from this repo's
+  `main`, for a commit on the private repo's `main`): setup fails a publish run early if
+  the commit is not on the private `main`. The job waits for the
   `mariadb-rpms-release` environment approval. It copies the published tree from R2,
   signs, stages and writes signed metadata in `almalinux:9`, then uploads with rclone
   in safe order (RPMs, hashed repodata, `repomd.xml` + `.asc`). Nothing is deleted.
@@ -105,7 +107,9 @@ Signing and R2 secrets exist only on this environment, so build and test jobs ne
 - The requested ref is validated against a strict pattern before checkout. The PR URL
   must match the private repo's PR URL pattern before the report job uses it.
 - Checkouts use `persist-credentials: false`, so later steps can't reuse the token.
-- Publishing needs a manual run on `main`, an environment approval and a single
+- Publishing needs a manual run from `main` here, and the built commit must be on the
+  private repo's `main`, checked with the GitHub compare API. So only reviewed,
+  merged code can ship. It also needs an environment approval and a single
   concurrency group, and it refuses to overwrite a published file.
 
 ## Related

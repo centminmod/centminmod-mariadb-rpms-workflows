@@ -45,6 +45,7 @@ jobs:
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
       sha: ${{ steps.m.outputs.sha }}
+      on_main: ${{ steps.main.outputs.on_main }}
     steps:
       - name: Validate the requested ref
         id: ref
@@ -75,6 +76,25 @@ jobs:
           echo "matrix=$json" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Building $SRC_REPO@$sha for EL $json" >> "$GITHUB_STEP_SUMMARY"
+
+      # Publishing must only ship reviewed code: the built commit has to be on the
+      # source repo's main, whatever ref this run was given.
+      - name: Check the commit is on the source repo's main
+        id: main
+        env:
+          GH_TOKEN: ${{ secrets.MARIADB_RPMS_REPO_TOKEN }}
+          SHA: ${{ steps.m.outputs.sha }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          status=$(gh api "repos/$SRC_REPO/compare/main...$SHA" --jq .status)
+          on_main=false
+          case $status in identical | behind) on_main=true ;; esac
+          echo "on_main=$on_main" >> "$GITHUB_OUTPUT"
+          echo "On $SRC_REPO main: $on_main (compare status: $status)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISH" = true ] && [ "$on_main" != true ]; then
+            echo "::error::publish needs a commit on $SRC_REPO main; $SHA is not (status: $status)"
+            exit 1
+          fi
 
   build:
     needs: setup
@@ -258,7 +278,7 @@ jobs:
 
   publish:
     needs: [setup, build, test]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && needs.setup.outputs.on_main == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Required reviewers and the signing/R2 secrets live on this environment.
