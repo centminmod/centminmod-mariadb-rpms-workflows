@@ -59,7 +59,16 @@ gh workflow run mariadb-106.yml -f ref=main -f els='8 9' -f publish=true
 ```
 
 `publish=true` needs every EL in `PUBLISH_ELS` in the same run. Build jobs time out
-after 330 minutes; real build times are not measured yet.
+after 330 minutes. Measured build times (first three runs, December 2026):
+
+| EL | Build job | Test job |
+|---|---|---|
+| 8 | 47–55 min | about 2 min |
+| 9 | 53–80 min | about 1 min |
+| 10 | 79–101 min | about 1 min |
+
+The ELs build in parallel, so a whole run takes about as long as the EL10 build:
+roughly 1h20m to 1h45m.
 
 ## Setup
 
