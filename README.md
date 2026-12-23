@@ -34,9 +34,11 @@ flowchart LR
   official MariaDB repo. Uploads `rpms-el<N>` and a summary.
 - **test**: starts `dockerfiles/Dockerfile-test` (`almalinux/<N>-init`) under Sysbox with
   systemd. It installs the official 10.6.28, writes data, upgrades to the build,
-  downgrades back with `distro-sync`, and checks the data each time. It then runs
-  the mtr tests the patches touch. EL10 has no official baseline, so it gets a fresh
-  install test.
+  writes more data, backs up and restores with mariadb-backup, downgrades back with
+  `distro-sync`, and checks the data each time. It then upgrades again and runs the
+  mtr tests the patches touch; a skipped patch test fails the job unless the private
+  repo's `mtr-skip-allow.txt` lists it. EL10 has no official baseline, so it gets a
+  fresh install with the backup and restore.
 - **publish** (only `workflow_dispatch` with `publish: true`, run from this repo's
   `main`, for a commit on the private repo's `main`): setup fails a publish run early if
   the commit is not on the private `main`. The job waits for the
